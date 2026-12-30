@@ -1,4 +1,5 @@
 import dns from 'dns/promises';
+import { BlockList, isIPv4, isIPv6 } from 'net';
 import * as cheerio from 'cheerio';
 import {
   ScanReport,
@@ -34,6 +35,16 @@ const KNOWN_TRACKERS: { pattern: RegExp; name: string; category: string }[] = [
   { pattern: /twitter\.com\/uwt\.js|static\.ads-twitter\.com/i, name: 'X / Twitter Ads Pixel', category: 'Advertising & Retargeting' },
 ];
 
+// Public IPv6 is 2000::/3 only; everything else (loopback, ULA, link-local, NAT64, mapped) is refused
+const IPV6_PUBLIC = new BlockList();
+IPV6_PUBLIC.addSubnet('2000::', 3, 'ipv6');
+// Special ranges inside 2000::/3: Teredo and protocol assignments, documentation, 6to4
+const IPV6_SPECIAL = new BlockList();
+IPV6_SPECIAL.addSubnet('2001::', 23, 'ipv6');
+IPV6_SPECIAL.addSubnet('2001:db8::', 32, 'ipv6');
+IPV6_SPECIAL.addSubnet('2002::', 16, 'ipv6');
+IPV6_SPECIAL.addSubnet('3fff::', 20, 'ipv6');
+
 /**
  * Validates whether an IP address belongs to private, loopback,
  * link-local, or cloud metadata ranges.
@@ -42,8 +53,10 @@ export function isIpForbidden(ip: string): boolean {
   const trimmed = ip.trim();
 
   // IPv6 checks
-  if (trimmed === '::1' || trimmed === '::') return true;
-  if (trimmed.startsWith('fe80:') || trimmed.startsWith('fc00:') || trimmed.startsWith('fd00:')) return true;
+  if (isIPv6(trimmed)) {
+    return !IPV6_PUBLIC.check(trimmed, 'ipv6') || IPV6_SPECIAL.check(trimmed, 'ipv6');
+  }
+  if (!isIPv4(trimmed)) return true; // invalid format treated as forbidden
 
   // IPv4 checks
   const parts = trimmed.split('.').map((p) => parseInt(p, 10));
@@ -51,7 +64,7 @@ export function isIpForbidden(ip: string): boolean {
     return true; // invalid format treated as forbidden
   }
 
-  const [p0, p1] = parts;
+  const [p0, p1, p2] = parts;
 
   // 127.0.0.0/8 (Loopback)
   if (p0 === 127) return true;
@@ -67,8 +80,8 @@ export function isIpForbidden(ip: string): boolean {
   if (p0 === 169 && p1 === 254) return true;
   // 100.64.0.0/10 (Carrier-grade NAT)
   if (p0 === 100 && p1 >= 64 && p1 <= 127) return true;
-  // 192.0.0.0/24 & 198.18.0.0/15 (Benchmarking & tests)
-  if (p0 === 192 && p1 === 0) return true;
+  // 192.0.0.0/24, 192.0.2.0/24 & 198.18.0.0/15 (reserved & tests). 192.0.64.0/18 is public (WordPress.com)
+  if (p0 === 192 && p1 === 0 && (p2 === 0 || p2 === 2)) return true;
   if (p0 === 198 && (p1 === 18 || p1 === 19)) return true;
   // 224.0.0.0/4 (Multicast) & 240.0.0.0/4 (Reserved)
   if (p0 >= 224) return true;
@@ -490,16 +503,15 @@ export async function runSafeWebsiteScan(targetUrl: string): Promise<ScanReport>
     crawledPagesContent.set(baseOrigin, { html: homepageHtml, headers: homepageHeaders });
   }
 
-  for (const pageUrl of discoveredPages) {
-    if (pageUrl === baseOrigin) continue;
-    try {
-      const res = await safeFetchWithRedirects(pageUrl, 3, 8000);
-      if (res.ok) {
-        crawledPagesContent.set(pageUrl, { html: res.text, headers: res.headers });
-      }
-    } catch {
-      // Continue to next page if one times out or errors
-    }
+  // Fetch 5 at a time so slow sites stay inside the 60s function limit
+  const pagesToCrawl = Array.from(discoveredPages).filter((p) => p !== baseOrigin);
+  for (let i = 0; i < pagesToCrawl.length; i += 5) {
+    const batch = pagesToCrawl.slice(i, i + 5);
+    // A page that times out or errors is skipped
+    const results = await Promise.all(batch.map((p) => safeFetchWithRedirects(p, 3, 8000).catch(() => null)));
+    results.forEach((res, j) => {
+      if (res?.ok) crawledPagesContent.set(batch[j], { html: res.text, headers: res.headers });
+    });
   }
 
   // -------------------------------------------------------------
